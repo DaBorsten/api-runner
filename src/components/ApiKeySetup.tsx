@@ -19,6 +19,8 @@ export function ApiKeySetup({ state, dispatch, onNext }: Props) {
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [dragging, setDragging] = useState(false);
+  // Captured once so the button does not pop in when this form adds the first key.
+  const [canCancel] = useState(state.apiKeys.length > 0);
   const dragCounter = useRef(0);
   const {
     saveApiKey,
@@ -199,6 +201,11 @@ export function ApiKeySetup({ state, dispatch, onNext }: Props) {
             }}
             autoFocus
           />
+          {canCancel && (
+            <button className="btn btn--ghost" onClick={onNext}>
+              {t("cancel")}
+            </button>
+          )}
           <button
             className="btn btn--primary"
             onClick={() => void handleSave()}
@@ -208,16 +215,6 @@ export function ApiKeySetup({ state, dispatch, onNext }: Props) {
           </button>
         </div>
       </div>
-
-      {state.apiKeys.length > 0 && (
-        <button
-          className="btn btn--ghost"
-          style={{ marginTop: 12 }}
-          onClick={onNext}
-        >
-          {t("cancel")}
-        </button>
-      )}
     </div>
   );
 }

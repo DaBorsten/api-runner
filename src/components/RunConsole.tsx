@@ -12,10 +12,14 @@ interface Props {
 
 export function RunConsole({ state, onCancel, onBack }: Props) {
   const { t } = useTranslation();
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const outputRef = useRef<HTMLDivElement>(null);
+  // Follow new output only while the user is at the bottom, so scrolling up
+  // to read an earlier line isn't undone by the next one.
+  const stickToBottom = useRef(true);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "instant" });
+    const el = outputRef.current;
+    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
   }, [state.outputLines]);
 
   const isRunning = state.runStatus === "running";
@@ -34,7 +38,7 @@ export function RunConsole({ state, onCancel, onBack }: Props) {
           {isRunning && (
             <button className="btn btn--danger" onClick={onCancel}>
               <Square size={14} fill="currentColor" strokeWidth={0} />
-              Cancel
+              {t("cancel")}
             </button>
           )}
           {!isRunning && (
@@ -50,20 +54,31 @@ export function RunConsole({ state, onCancel, onBack }: Props) {
         </div>
       </div>
 
-      <div className="console-output">
+      <div
+        className="console-output"
+        ref={outputRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottom.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+        }}
+      >
         {state.outputLines.map((line, i) => (
-          <div key={i} className={`console-line ${getLineClass(line)}`}>
-            {line}
-          </div>
+          <ConsoleLine key={i} line={line} />
         ))}
         {state.outputLines.length === 0 && (
           <div className="console-line">{t("noOutput")}</div>
         )}
-        <div ref={bottomRef} />
       </div>
     </div>
   );
 }
+
+// Lines never change once printed, so each new batch only renders new lines
+// instead of re-rendering the whole (possibly huge) console.
+const ConsoleLine = React.memo(function ConsoleLine({ line }: { line: string }) {
+  return <div className={`console-line ${getLineClass(line)}`}>{line}</div>;
+});
 
 function getLineClass(line: string): string {
   if (

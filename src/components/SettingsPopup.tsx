@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import type { ThemeMode } from "../hooks/useTheme";
+import { SegmentedControl } from "./SegmentedControl";
 
 type UpdateStatus = "idle" | "checking" | "up-to-date" | "available" | "error";
 
@@ -27,10 +28,6 @@ export function SettingsPopup({
   const { t, i18n } = useTranslation();
   const overlayRef = useRef<HTMLDivElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
-  const pillRef = useRef<HTMLSpanElement>(null);
-  const btnRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const langPillRef = useRef<HTMLSpanElement>(null);
-  const langBtnRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const THEME_OPTIONS: { value: ThemeMode; label: string }[] = useMemo(
     () => [
@@ -51,6 +48,9 @@ export function SettingsPopup({
 
   const [version, setVersion] = useState("");
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
+  const [okLeaving, setOkLeaving] = useState(false);
+  // Skip the text blur-in on first render, only animate after a check.
+  const [hasChecked, setHasChecked] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
   const [isInstalling, setIsInstalling] = useState(false);
@@ -90,29 +90,24 @@ export function SettingsPopup({
 
   useFocusTrap(popupRef, !isClosing);
 
-  // Animate theme segmented-control pill
+  // Up-to-date state shows briefly inside the button, then reverts.
   useEffect(() => {
-    const idx = THEME_OPTIONS.findIndex((o) => o.value === theme);
-    const btn = btnRefs.current[idx];
-    const pill = pillRef.current;
-    if (!btn || !pill) return;
-    const containerPad = 3;
-    pill.style.width = `${btn.offsetWidth}px`;
-    pill.style.transform = `translateX(${btn.offsetLeft - containerPad}px)`;
-  }, [theme, i18n.language, THEME_OPTIONS]);
-
-  // Animate language segmented-control pill
-  useEffect(() => {
-    const idx = LANG_OPTIONS.findIndex((o) => o.value === i18n.language);
-    const btn = langBtnRefs.current[idx];
-    const pill = langPillRef.current;
-    if (!btn || !pill) return;
-    const containerPad = 3;
-    pill.style.width = `${btn.offsetWidth}px`;
-    pill.style.transform = `translateX(${btn.offsetLeft - containerPad}px)`;
-  }, [i18n.language, LANG_OPTIONS]);
+    if (updateStatus !== "up-to-date") return;
+    const leave = setTimeout(() => setOkLeaving(true), 3000);
+    const reset = setTimeout(() => {
+      setOkLeaving(false);
+      setUpdateStatus("idle");
+      setStatusMsg("");
+    }, 3250); // 3000 + exit animation duration
+    return () => {
+      clearTimeout(leave);
+      clearTimeout(reset);
+    };
+  }, [updateStatus]);
 
   async function handleCheckForUpdates() {
+    setHasChecked(true);
+    setOkLeaving(false);
     setUpdateStatus("checking");
     setStatusMsg("");
     setPendingUpdate(null);
@@ -191,21 +186,11 @@ export function SettingsPopup({
               <span className="sp-row-label">{t("appearance")}</span>
               <span className="sp-row-desc">{t("appearanceDesc")}</span>
             </div>
-            <div className="sp-seg" role="group">
-              <span className="sp-seg-pill" ref={pillRef} />
-              {THEME_OPTIONS.map((opt, i) => (
-                <button
-                  key={opt.value}
-                  ref={(el) => {
-                    btnRefs.current[i] = el;
-                  }}
-                  className={`sp-seg-btn${theme === opt.value ? " sp-seg-btn--active" : ""}`}
-                  onClick={() => onThemeChange(opt.value)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              options={THEME_OPTIONS}
+              value={theme}
+              onChange={onThemeChange}
+            />
           </div>
 
           {/* Divider */}
@@ -217,21 +202,11 @@ export function SettingsPopup({
               <span className="sp-row-label">{t("language")}</span>
               <span className="sp-row-desc">{t("languageDesc")}</span>
             </div>
-            <div className="sp-seg" role="group">
-              <span className="sp-seg-pill" ref={langPillRef} />
-              {LANG_OPTIONS.map((opt, i) => (
-                <button
-                  key={opt.value}
-                  ref={(el) => {
-                    langBtnRefs.current[i] = el;
-                  }}
-                  className={`sp-seg-btn${i18n.language === opt.value ? " sp-seg-btn--active" : ""}`}
-                  onClick={() => void i18n.changeLanguage(opt.value)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              options={LANG_OPTIONS}
+              value={i18n.language}
+              onChange={(lng) => void i18n.changeLanguage(lng)}
+            />
           </div>
 
           {/* Divider */}
@@ -255,13 +230,34 @@ export function SettingsPopup({
               onClick={() => void handleCheckForUpdates()}
               disabled={updateStatus === "checking"}
             >
-              <RefreshCw
-                size={13}
-                className={updateStatus === "checking" ? "sp-spin" : ""}
-              />
-              {updateStatus === "checking"
-                ? t("checking")
-                : t("checkForUpdates")}
+              {updateStatus === "up-to-date" ? (
+                <CheckCircle
+                  size={13}
+                  className={`sp-ok-icon ${okLeaving ? "sp-slide-out" : "sp-slide-in"}`}
+                />
+              ) : (
+                <RefreshCw
+                  size={13}
+                  className={updateStatus === "checking" ? "sp-spin" : ""}
+                />
+              )}
+              <span
+                key={updateStatus}
+                aria-live="polite"
+                className={
+                  okLeaving
+                    ? "sp-blur-out"
+                    : hasChecked
+                      ? "sp-blur-in"
+                      : ""
+                }
+              >
+                {updateStatus === "checking"
+                  ? t("checking")
+                  : updateStatus === "up-to-date"
+                    ? t("upToDate")
+                    : t("checkForUpdates")}
+              </span>
             </button>
           )}
           {updateStatus === "available" && !isInstalling && (
@@ -288,9 +284,8 @@ export function SettingsPopup({
             </div>
           )}
 
-          {statusMsg && !isInstalling && (
+          {statusMsg && !isInstalling && updateStatus !== "up-to-date" && (
             <div className={`sp-status sp-status--${updateStatus}`}>
-              {updateStatus === "up-to-date" && <CheckCircle size={13} />}
               {updateStatus === "error" && <XCircle size={13} />}
               {updateStatus === "available" && <Download size={13} />}
               <span>{statusMsg}</span>

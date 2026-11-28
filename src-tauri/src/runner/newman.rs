@@ -6,8 +6,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 
 use super::report::{AssertionResult, Header, NewmanRunResult, RequestResult, RunStats};
 
@@ -182,16 +182,29 @@ module.exports = function (newman, options) {
 
 const REPORTER_NAME: &str = "nobody";
 
-/// Run the collection via the global `newman` binary, streaming its output to
-/// `sink` line by line, and return the parsed report.
-pub async fn run(
-    sink: OutputSink,
-    report_path: &str,
-    args: NewmanArgs<'_>,
-) -> Result<NewmanRunResult, String> {
-    let node_path_dir = std::path::Path::new(report_path)
-        .with_extension("")
-        .with_extension("reporter_modules");
+/// Bootstrap for a pre-started ("warm") newman process. Loading newman and
+/// postman-runtime takes ~1s, so this does the `require` while the user is
+/// still on the config page, then waits for the run's argv as JSON on stdin.
+const WARM_SRC: &str = r#"
+const bin = process.argv[2];
+const run = require(bin);
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', function (c) { input += c; });
+process.stdin.on('end', function () {
+    if (!input) return; // parent went away without starting a run
+    run([process.argv[0], bin].concat(JSON.parse(input)));
+});
+"#;
+
+/// Stable per-dir location for the fake reporter package (and the warm
+/// bootstrap), so a process started before the run already has it on
+/// `NODE_PATH`.
+fn reporter_dir(base: &std::path::Path) -> std::path::PathBuf {
+    base.join("reporter_modules")
+}
+
+async fn write_reporter(node_path_dir: &std::path::Path) -> Result<(), String> {
     let pkg_dir = node_path_dir.join(format!("newman-reporter-{REPORTER_NAME}"));
     tokio::fs::create_dir_all(&pkg_dir)
         .await
@@ -204,48 +217,11 @@ pub async fn run(
     .map_err(|e| e.to_string())?;
     tokio::fs::write(pkg_dir.join("index.js"), JSON_REPORTER_SRC)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
 
-    let bin = if cfg!(windows) {
-        "newman.cmd"
-    } else {
-        "newman"
-    };
-    let mut cmd = Command::new(bin);
-    cmd.arg("run")
-        .arg(args.collection_path)
-        .arg("--reporters")
-        .arg(format!("cli,{REPORTER_NAME}"))
-        .arg(format!("--reporter-{REPORTER_NAME}-export"))
-        .arg(report_path)
-        .arg("-n")
-        .arg(args.iterations.max(1).to_string());
-    if let Some(folder) = args.folder {
-        cmd.arg("--folder").arg(folder);
-    }
-    if let Some(data_file) = args.data_file {
-        cmd.arg("-d").arg(data_file);
-    }
-    if let Some(env_file) = args.env_file {
-        cmd.arg("-e").arg(env_file);
-    }
-    let opts = args.options;
-    if let Some(ms) = opts.delay_request.filter(|ms| *ms > 0) {
-        cmd.arg("--delay-request").arg(ms.to_string());
-    }
-    if let Some(ms) = opts.timeout_request.filter(|ms| *ms > 0) {
-        cmd.arg("--timeout-request").arg(ms.to_string());
-    }
-    if opts.bail {
-        cmd.arg("--bail");
-    }
-    if opts.insecure {
-        cmd.arg("--insecure");
-    }
-    for var in opts.env_vars.iter().filter(|v| !v.key.trim().is_empty()) {
-        cmd.arg("--env-var")
-            .arg(format!("{}={}", var.key.trim(), var.value));
-    }
+/// Common setup for both the cold `newman` and the warm `node` process.
+fn configure(cmd: &mut Command, node_path_dir: &std::path::Path) {
     let node_path = match std::env::var("NODE_PATH") {
         Ok(existing) if !existing.is_empty() => {
             let sep = if cfg!(windows) { ";" } else { ":" };
@@ -259,15 +235,152 @@ pub async fn run(
     {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+}
 
-    let mut child = cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "Newman ist nicht installiert oder nicht im PATH. Bitte global installieren, z.B. mit `npm i -g newman` (oder bun, pnpm, ...)."
-                .to_string()
+/// Locate the global newman's `bin/newman.js` via PATH: the npm `newman.cmd`
+/// shim's sibling `node_modules` on Windows, the bin symlink elsewhere.
+/// shortcut: shims that aren't npm-style (e.g. pnpm's shell scripts) aren't
+/// resolved, those just keep the cold start.
+fn find_newman_js() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        let js = if cfg!(windows) {
+            dir.join("newman.cmd")
+                .is_file()
+                .then(|| dir.join("node_modules/newman/bin/newman.js"))?
         } else {
-            e.to_string()
+            std::fs::canonicalize(dir.join("newman")).ok()?
+        };
+        (js.is_file() && js.ends_with("bin/newman.js")).then_some(js)
+    })
+}
+
+/// Start a node process with newman already loaded, waiting for a run's
+/// arguments. `None` when newman/node can't be found; runs then start cold.
+pub async fn prewarm(base_dir: &std::path::Path) -> Option<Child> {
+    let js = find_newman_js()?;
+    let node_path_dir = reporter_dir(base_dir);
+    write_reporter(&node_path_dir).await.ok()?;
+    let warm_js = node_path_dir.join("warm.js");
+    tokio::fs::write(&warm_js, WARM_SRC).await.ok()?;
+    let mut cmd = Command::new("node");
+    cmd.arg(&warm_js).arg(js).stdin(Stdio::piped()).kill_on_drop(true);
+    configure(&mut cmd, &node_path_dir);
+    cmd.spawn().ok()
+}
+
+/// Hand the run's argv to a warm process. `None` if it already died, so the
+/// caller falls back to a cold start.
+async fn start_warm(mut child: Child, args: &[String]) -> Option<Child> {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return None;
+    }
+    let mut stdin = child.stdin.take()?;
+    let json = serde_json::to_vec(args).ok()?;
+    stdin.write_all(&json).await.ok()?;
+    drop(stdin); // EOF tells the bootstrap to start
+    Some(child)
+}
+
+/// Kill newman and anything it started. On Windows the cold start runs
+/// through `cmd.exe /c newman.cmd`, and killing just that would orphan the
+/// node process, so the whole tree goes.
+async fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut taskkill = Command::new("taskkill");
+        taskkill
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let _ = taskkill.status().await;
+    }
+    let _ = child.kill().await;
+}
+
+/// Run the collection via the global `newman` (using `warm` if given, see
+/// `prewarm`), streaming its output to `sink` line by line, and return the
+/// parsed report.
+/// `cancel`: when it fires (or its sender is dropped), newman is killed and
+/// the run ends with an error. `None` runs to completion.
+pub async fn run(
+    sink: OutputSink,
+    report_path: &str,
+    args: NewmanArgs<'_>,
+    warm: Option<Child>,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<NewmanRunResult, String> {
+    let base_dir = std::path::Path::new(report_path)
+        .parent()
+        .ok_or("report path has no parent")?;
+    let node_path_dir = reporter_dir(base_dir);
+    write_reporter(&node_path_dir).await?;
+
+    let mut argv: Vec<String> = vec![
+        "run".into(),
+        args.collection_path.into(),
+        "--reporters".into(),
+        format!("cli,{REPORTER_NAME}"),
+        format!("--reporter-{REPORTER_NAME}-export"),
+        report_path.into(),
+        "-n".into(),
+        args.iterations.max(1).to_string(),
+    ];
+    if let Some(folder) = args.folder {
+        argv.extend(["--folder".into(), folder.into()]);
+    }
+    if let Some(data_file) = args.data_file {
+        argv.extend(["-d".into(), data_file.into()]);
+    }
+    if let Some(env_file) = args.env_file {
+        argv.extend(["-e".into(), env_file.into()]);
+    }
+    let opts = args.options;
+    if let Some(ms) = opts.delay_request.filter(|ms| *ms > 0) {
+        argv.extend(["--delay-request".into(), ms.to_string()]);
+    }
+    if let Some(ms) = opts.timeout_request.filter(|ms| *ms > 0) {
+        argv.extend(["--timeout-request".into(), ms.to_string()]);
+    }
+    if opts.bail {
+        argv.push("--bail".into());
+    }
+    if opts.insecure {
+        argv.push("--insecure".into());
+    }
+    for var in opts.env_vars.iter().filter(|v| !v.key.trim().is_empty()) {
+        argv.extend([
+            "--env-var".into(),
+            format!("{}={}", var.key.trim(), var.value),
+        ]);
+    }
+
+    let warm = match warm {
+        Some(child) => start_warm(child, &argv).await,
+        None => None,
+    };
+    let mut child = match warm {
+        Some(child) => child,
+        None => {
+            let bin = if cfg!(windows) {
+                "newman.cmd"
+            } else {
+                "newman"
+            };
+            let mut cmd = Command::new(bin);
+            cmd.args(&argv);
+            configure(&mut cmd, &node_path_dir);
+            cmd.spawn().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "Newman ist nicht installiert oder nicht im PATH. Bitte global installieren, z.B. mit `npm i -g newman` (oder bun, pnpm, ...)."
+                        .to_string()
+                } else {
+                    e.to_string()
+                }
+            })?
         }
-    })?;
+    };
 
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
@@ -287,10 +400,26 @@ pub async fn run(
         }
     });
 
-    let status = child.wait().await.map_err(|e| e.to_string())?;
+    let cancelled = async {
+        match cancel {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let status = tokio::select! {
+        status = child.wait() => status.map_err(|e| e.to_string())?,
+        () = cancelled => {
+            kill_tree(&mut child).await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            let _ = tokio::fs::remove_file(report_path).await;
+            return Err("run cancelled".into());
+        }
+    };
     let _ = stdout_task.await;
     let _ = stderr_task.await;
-    let _ = tokio::fs::remove_dir_all(&node_path_dir).await;
 
     if !status.success() && !std::path::Path::new(report_path).exists() {
         return Err(format!("newman exited with {status}"));
