@@ -333,8 +333,29 @@ export default function App() {
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
 
   const [configOpen, setConfigOpen] = useState(false);
+  // Set by handleRun so closing the config page for a run keeps the
+  // prewarmed newman process for that run instead of killing it.
+  const runStartingRef = useRef(false);
+  // Start newman in the background while the user configures the run, so
+  // the run itself skips newman's ~1s startup. Leaving the page without a
+  // run kills it again.
+  useEffect(() => {
+    if (!configOpen) return;
+    runStartingRef.current = false;
+    invoke("prewarm_newman").catch((err: unknown) =>
+      console.error("[newman] prewarm failed:", err),
+    );
+    return () => {
+      if (!runStartingRef.current) {
+        invoke("discard_prewarmed_newman").catch((err: unknown) =>
+          console.error("[newman] discard prewarm failed:", err),
+        );
+      }
+    };
+  }, [configOpen]);
   const [configClosing, setConfigClosing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [appError, setAppError] = useState<string | null>(null);
   const [newmanInstalled, setNewmanInstalled] = useState<boolean | null>(null);
   const [newmanWarningOpen, setNewmanWarningOpen] = useState(false);
   // Starts true: the mount effect below runs the first check.
@@ -385,13 +406,17 @@ export default function App() {
   useEffect(() => {
     invoke<RunPreset[]>("get_presets")
       .then(setPresets)
-      .catch((err) => console.error("[presets] failed to load:", err));
+      .catch((err) => {
+        console.error("[presets] failed to load:", err);
+        setAppError("errorLoadPresets");
+      });
   }, []);
 
   function persistPresets(next: RunPreset[]) {
     setPresets(next);
     invoke("save_presets", { presets: next }).catch((err: unknown) => {
       console.error("[presets] failed to save:", err);
+      setAppError("errorSavePresets");
       dispatch({ type: "SET_ERROR", payload: String(err) });
     });
   }
@@ -517,6 +542,14 @@ export default function App() {
     }
   }, [history]);
 
+  // Keyboard / double-click resize; drag persists on mouseup instead.
+  function setSidebarWidth(w: number) {
+    const clamped = Math.max(220, Math.min(400, w));
+    setHistorySidebarWidth(clamped);
+    sidebarWidthRef.current = clamped;
+    localStorage.setItem("history-sidebar-width", String(clamped));
+  }
+
   useEffect(() => {
     function onMove(e: MouseEvent) {
       if (!sidebarResizing.current) return;
@@ -575,12 +608,16 @@ export default function App() {
   useEffect(() => {
     if (!contextMenu) return;
     const close = () => setContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
     window.addEventListener("click", close);
     window.addEventListener("contextmenu", close);
-    window.addEventListener("keydown", (e) => e.key === "Escape" && close());
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("click", close);
       window.removeEventListener("contextmenu", close);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [contextMenu]);
 
@@ -626,7 +663,10 @@ export default function App() {
     setSelectedIds(new Set());
   }
 
-  function handleHistoryItemClick(run: RunHistoryEntry, e: React.MouseEvent) {
+  function handleHistoryItemClick(
+    run: RunHistoryEntry,
+    e: React.MouseEvent | React.KeyboardEvent,
+  ) {
     if (e.shiftKey && lastClickedId.current != null) {
       const displayOrder = [
         ...history.filter((h) => pinnedIds.has(h.id)),
@@ -681,7 +721,7 @@ export default function App() {
         (e.ctrlKey || e.metaKey) &&
         !e.shiftKey &&
         !e.altKey &&
-        e.key.toLowerCase() === "i" &&
+        (e.key.toLowerCase() === "i" || e.key === ",") &&
         heldKeys.size === 1
       ) {
         e.preventDefault();
@@ -719,11 +759,28 @@ export default function App() {
       <div
         key={run.id}
         className={`history-item ${active ? "history-item--active" : ""} ${selectedIds.has(run.id) ? "history-item--selected" : ""} ${deletingIds.has(run.id) ? "history-item--deleting" : ""}`}
+        role="button"
+        tabIndex={0}
+        aria-current={active || undefined}
         onClick={(e) => handleHistoryItemClick(run, e)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleHistoryItemClick(run, e);
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          setContextMenu({ id: run.id, x: e.clientX, y: e.clientY });
+          // Menu key / Shift+F10 fire contextmenu without a pointer position.
+          const r = e.currentTarget.getBoundingClientRect();
+          const fromKeyboard = e.clientX === 0 && e.clientY === 0;
+          setContextMenu({
+            id: run.id,
+            x: fromKeyboard ? r.left + 16 : e.clientX,
+            y: fromKeyboard ? r.bottom : e.clientY,
+          });
         }}
       >
         <div className="history-item-top">
@@ -784,15 +841,19 @@ export default function App() {
           }
         }
       })
-      .catch((err) => console.error("[init] failed to load API keys:", err));
+      .catch((err) => {
+        console.error("[init] failed to load API keys:", err);
+        setAppError("errorLoadApiKeys");
+      });
     api
       .getLocalCollections()
       .then((cols) => {
         dispatch({ type: "SET_LOCAL_COLLECTIONS", payload: cols });
       })
-      .catch((err) =>
-        console.error("[init] failed to load local collections:", err),
-      );
+      .catch((err) => {
+        console.error("[init] failed to load local collections:", err);
+        setAppError("errorLoadLocalCollections");
+      });
   }, [api]);
 
   const hasAnySource =
@@ -808,6 +869,7 @@ export default function App() {
       setNewmanWarningOpen(true);
       return;
     }
+    runStartingRef.current = true;
     closeConfig();
     // Clear the previous run's output immediately so the console doesn't flash
     // stale lines during the async export step before the new run launches.
@@ -815,11 +877,11 @@ export default function App() {
     dispatch({ type: "SET_STEP", payload: 3 });
     runLaunchedRef.current = false;
     try {
-      let collectionPath: string;
+      let collectionPromise: Promise<string>;
       if (state.selectedLocalCollection) {
-        collectionPath = state.selectedLocalCollection.path;
+        collectionPromise = Promise.resolve(state.selectedLocalCollection.path);
       } else if (state.selectedCollection && activeKey) {
-        collectionPath = await api.exportCollection(
+        collectionPromise = api.exportCollection(
           activeKey.id,
           state.selectedCollection.uid,
         );
@@ -827,13 +889,15 @@ export default function App() {
         return;
       }
 
-      let resolvedEnvFile = state.runConfig.envFile;
-      if (!resolvedEnvFile && state.selectedEnvironmentUid && activeKey) {
-        resolvedEnvFile = await api.exportEnvironment(
-          activeKey.id,
-          state.selectedEnvironmentUid,
-        );
-      }
+      // Both exports are independent Postman API calls; fetch them in parallel.
+      const envPromise =
+        !state.runConfig.envFile && state.selectedEnvironmentUid && activeKey
+          ? api.exportEnvironment(activeKey.id, state.selectedEnvironmentUid)
+          : Promise.resolve(state.runConfig.envFile);
+      const [collectionPath, resolvedEnvFile] = await Promise.all([
+        collectionPromise,
+        envPromise,
+      ]);
 
       // From here on a run is genuinely being attempted (collection/env
       // resolved) — even if the invoke below rejects, it belongs in history
@@ -922,6 +986,7 @@ export default function App() {
         })
         .catch((e) => {
           console.error("Error recording run in history:", e);
+          setAppError("errorRecordRun");
         });
     }
   }, [state.runStatus]);
@@ -1059,6 +1124,28 @@ export default function App() {
 
   const canRun = !!(state.selectedCollection ?? state.selectedLocalCollection);
 
+  const newmanChip = newmanInstalled !== null && (
+    <span
+      className={`newman-status-chip${newmanInstalled ? " newman-status-chip--ok" : " newman-status-chip--missing"}`}
+      title={
+        newmanInstalled
+          ? t("newmanInstalled")
+          : `${t("newmanNotInstalled")} — ${t("newmanNotInstalledTooltip")}`
+      }
+    >
+      <span className="newman-status-dot" />
+      {newmanInstalled ? t("newmanInstalled") : t("newmanNotInstalled")}
+      <button
+        className="newman-status-refresh"
+        onClick={checkNewmanInstalled}
+        disabled={newmanChecking}
+        title={t("newmanRecheck")}
+      >
+        <RefreshCw size={11} className={newmanChecking ? "spin" : undefined} />
+      </button>
+    </span>
+  );
+
   if (setupMode) {
     return (
       <div className="app">
@@ -1067,6 +1154,7 @@ export default function App() {
             <Play size={14} /> API Runner
           </span>
           <div className="app-header-right">
+            {newmanChip}
             <button
               className="settings-open-btn"
               onClick={() => setSettingsOpen(true)}
@@ -1107,30 +1195,7 @@ export default function App() {
           <Play size={14} /> API Runner
         </span>
         <div className="app-header-right">
-          {newmanInstalled !== null && (
-            <span
-              className={`newman-status-chip${newmanInstalled ? " newman-status-chip--ok" : " newman-status-chip--missing"}`}
-              title={
-                newmanInstalled
-                  ? t("newmanInstalled")
-                  : `${t("newmanNotInstalled")} — ${t("newmanNotInstalledTooltip")}`
-              }
-            >
-              <span className="newman-status-dot" />
-              {newmanInstalled ? t("newmanInstalled") : t("newmanNotInstalled")}
-              <button
-                className="newman-status-refresh"
-                onClick={checkNewmanInstalled}
-                disabled={newmanChecking}
-                title={t("newmanRecheck")}
-              >
-                <RefreshCw
-                  size={11}
-                  className={newmanChecking ? "spin" : undefined}
-                />
-              </button>
-            </span>
-          )}
+          {newmanChip}
           <button
             className="settings-open-btn"
             onClick={() => setSettingsOpen(true)}
@@ -1216,6 +1281,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <button
+              autoFocus
               onClick={() => {
                 togglePin(contextMenu.id);
                 setContextMenu(null);
@@ -1246,18 +1312,50 @@ export default function App() {
             document.body.classList.add("is-resizing");
             e.preventDefault();
           }}
+          onDoubleClick={() => setSidebarWidth(280)}
+          onKeyDown={(e) => {
+            const step = e.shiftKey ? 40 : 10;
+            if (e.key === "ArrowLeft") setSidebarWidth(historySidebarWidth - step);
+            else if (e.key === "ArrowRight")
+              setSidebarWidth(historySidebarWidth + step);
+            else if (e.key === "Home") setSidebarWidth(220);
+            else if (e.key === "End") setSidebarWidth(400);
+            else return;
+            e.preventDefault();
+          }}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("resizeSidebar")}
+          aria-valuemin={220}
+          aria-valuemax={400}
+          aria-valuenow={historySidebarWidth}
+          tabIndex={0}
         />
 
         {/* Main content */}
         <main className="app-main">
+          {appError && (
+            <div className="app-error-banner" role="alert">
+              <AlertTriangle size={14} />
+              <span>{t(appError)}</span>
+              <button
+                onClick={() => setAppError(null)}
+                title={t("close")}
+                aria-label={t("close")}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
           {state.step === 3 && (
             <RunConsole
               state={state}
               dispatch={dispatch}
               onCancel={() => {
-                cancelRun().catch((err: unknown) =>
-                  console.error("[run] cancel failed:", err),
-                );
+                cancelRun().catch((err: unknown) => {
+                  console.error("[run] cancel failed:", err);
+                  setAppError("errorCancelRun");
+                });
               }}
               onBack={() => dispatch({ type: "SET_STEP", payload: 1 })}
             />
@@ -1357,7 +1455,7 @@ export default function App() {
                 {t("cancel")}
               </button>
               <button
-                className="confirm-btn confirm-btn--delete"
+                className="confirm-btn confirm-btn--primary"
                 onClick={commitRename}
               >
                 {t("save")}

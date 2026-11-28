@@ -14,6 +14,7 @@ import {
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { RunHistoryEntry } from "../App";
+import { SegmentedControl } from "./SegmentedControl";
 import type { AppAction, AppState, Header, RequestResult } from "../types";
 import {
   exportFileName,
@@ -124,20 +125,22 @@ export function RunSummary({
             in {(run.duration / 1000).toFixed(1)}s
           </span>
         </div>
-        <div className="result-tabs">
-          <button
-            className={`result-tab ${tab === "summary" ? "result-tab--active" : ""}`}
-            onClick={() => setTab("summary")}
-          >
-            Summary
-          </button>
-          <button
-            className={`result-tab ${tab === "console" ? "result-tab--active" : ""}`}
-            onClick={() => setTab("console")}
-          >
-            <Terminal size={12} /> Console
-          </button>
-        </div>
+        <SegmentedControl
+          className="result-seg"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "summary", label: "Summary" },
+            {
+              value: "console",
+              label: (
+                <>
+                  <Terminal size={12} /> Console
+                </>
+              ),
+            },
+          ]}
+        />
         <ExportMenu
           disabled={run.requestResults.length === 0}
           onExport={(kind) => void exportAs(kind)}

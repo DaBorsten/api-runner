@@ -42,6 +42,7 @@ import { DataFilePreview } from "./DataFilePreview";
 import { PresetMenu } from "./PresetMenu";
 import { RequestBodyViewer } from "./RequestBodyViewer";
 import { RunOptionsSection } from "./RunOptionsSection";
+import { SegmentedControl } from "./SegmentedControl";
 
 function hideEnvDropdown() {
   document.getElementById("env-dropdown-popover")?.hidePopover();
@@ -998,9 +999,9 @@ export function RunConfigDrawer({
                 {syncStatus === "syncing" ? (
                   <span className="bc-refresh-spinner" />
                 ) : syncStatus === "error" ? (
-                  <AlertCircle size={11} />
+                  <AlertCircle size={12} />
                 ) : (
-                  <RefreshCw size={11} />
+                  <RefreshCw size={12} />
                 )}
               </button>
             ) : undefined
@@ -1424,24 +1425,35 @@ export function RunConfigDrawer({
                 <X size={14} />
               </button>
             </div>
-            <div className="popup-tabs">
-              <button
-                className={`popup-tab ${popupTab === "apikey" ? "popup-tab--active" : ""}`}
-                onClick={() => {
-                  setPopupTab("apikey");
+            <SegmentedControl
+              className="seg--block popup-seg"
+              value={popupTab}
+              onChange={(tab) => {
+                setPopupTab(tab);
+                if (tab === "apikey") {
                   setPendingLocalFile(null);
                   setInputLocalName("");
-                }}
-              >
-                <Key size={13} /> {t("apiKeyTab")}
-              </button>
-              <button
-                className={`popup-tab ${popupTab === "file" ? "popup-tab--active" : ""}`}
-                onClick={() => setPopupTab("file")}
-              >
-                <FileText size={13} /> {t("localFileTab")}
-              </button>
-            </div>
+                }
+              }}
+              options={[
+                {
+                  value: "apikey",
+                  label: (
+                    <>
+                      <Key size={13} /> {t("apiKeyTab")}
+                    </>
+                  ),
+                },
+                {
+                  value: "file",
+                  label: (
+                    <>
+                      <FileText size={13} /> {t("localFileTab")}
+                    </>
+                  ),
+                },
+              ]}
+            />
             {popupTab === "apikey" && (
               <div className="popup-body">
                 <p className="popup-desc">{t("apiKeyDesc")}</p>
@@ -1692,21 +1704,19 @@ export function RunConfigDrawer({
         <div className="config-summary-section">
           <div className="config-summary-label-row">
             <div className="config-summary-label">{t("environment")}</div>
-            <div className="env-mode-toggle">
-              <button
-                className={`env-mode-btn${envMode === "postman" ? " env-mode-btn--active" : ""}`}
-                onClick={() => setEnvMode("postman")}
-                disabled={!!state.selectedLocalCollection}
-              >
-                {t("postman")}
-              </button>
-              <button
-                className={`env-mode-btn${envMode === "local" ? " env-mode-btn--active" : ""}`}
-                onClick={() => setEnvMode("local")}
-              >
-                {t("localFile")}
-              </button>
-            </div>
+            <SegmentedControl
+              className="seg--sm"
+              value={envMode}
+              onChange={setEnvMode}
+              options={[
+                {
+                  value: "postman",
+                  label: t("postman"),
+                  disabled: !!state.selectedLocalCollection,
+                },
+                { value: "local", label: t("localFile") },
+              ]}
+            />
           </div>
           {envMode === "postman" && (
             <div className="env-postman-wrap">

@@ -330,6 +330,8 @@ async fn run_in(scratch: &Path, args: &RunArgs) -> Result<NewmanRunResult, Strin
             iterations: payload.iterations,
             options: &payload.options,
         },
+        None,
+        None,
     )
     .await
 }

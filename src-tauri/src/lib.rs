@@ -25,6 +25,14 @@ pub struct AppState {
     pub last_result: Mutex<Option<NewmanRunResult>>,
     /// Shared HTTP client — reused across requests for connection pooling.
     pub http: reqwest::Client,
+    /// newman process started while the config page is open, consumed by the
+    /// next run (see `runner::newman::prewarm`).
+    pub warm_newman: Mutex<Option<tokio::process::Child>>,
+    /// Cleared by `discard_prewarmed_newman`, so a prewarm still spawning when
+    /// the config page closes drops its process instead of storing it.
+    pub warm_wanted: AtomicBool,
+    /// Fired by `stop_current` to kill the in-flight newman process.
+    pub cancel_run: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 // ── Stored types ──────────────────────────────────────────────────────────────
@@ -1238,6 +1246,9 @@ async fn download_collection(
 fn stop_current(state: &AppState) {
     state.generation.fetch_add(1, Ordering::SeqCst);
     state.running.store(false, Ordering::SeqCst);
+    if let Some(tx) = state.cancel_run.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = tx.send(());
+    }
 }
 
 /// Split CSV content into records, honouring RFC-4180 quoted fields that may
@@ -1412,6 +1423,37 @@ async fn prepare_run_inputs(
     Ok((collection_path, data_file_path))
 }
 
+/// Start a newman process in the background so the next run skips newman's
+/// ~1s module loading. No-op while one is already waiting; failures are
+/// ignored since the run then just starts cold.
+#[tauri::command]
+async fn prewarm_newman(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.warm_wanted.store(true, Ordering::SeqCst);
+    {
+        let mut warm = state.warm_newman.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = warm.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                return Ok(());
+            }
+        }
+        *warm = None;
+    }
+    let child = runner::newman::prewarm(&runs_dir(&app)?).await;
+    let mut slot = state.warm_newman.lock().unwrap_or_else(|e| e.into_inner());
+    if state.warm_wanted.load(Ordering::SeqCst) {
+        *slot = child;
+    }
+    Ok(())
+}
+
+/// The config page closed without a run: kill the waiting newman process
+/// (`kill_on_drop`) so it doesn't sit in memory.
+#[tauri::command]
+fn discard_prewarmed_newman(state: State<'_, AppState>) {
+    state.warm_wanted.store(false, Ordering::SeqCst);
+    state.warm_newman.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 #[tauri::command]
 async fn run_newman(
     app: AppHandle,
@@ -1430,6 +1472,15 @@ async fn run_newman(
 
     let dir = runs_dir(&app)?;
     let (collection_path, data_file_path) = prepare_run_inputs(&dir, &payload).await?;
+    // A prewarm still spawning now drops its process instead of leaving it idle.
+    // Under the lock so it can't interleave with prewarm's check-and-store.
+    let warm = {
+        let mut slot = state.warm_newman.lock().unwrap_or_else(|e| e.into_inner());
+        state.warm_wanted.store(false, Ordering::SeqCst);
+        slot.take()
+    };
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    *state.cancel_run.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel_tx);
 
     let app_for_task = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1450,6 +1501,8 @@ async fn run_newman(
                 iterations: payload.iterations,
                 options: &payload.options,
             },
+            warm,
+            Some(cancel_rx),
         )
         .await;
 
@@ -1695,9 +1748,9 @@ fn set_window_theme(app: AppHandle, theme: String) -> Result<Option<String>, Str
 
 #[tauri::command]
 async fn cancel_newman(state: State<'_, AppState>) -> Result<(), String> {
-    // Bumps the generation counter so the in-flight run task's `events::run`
-    // loop notices between requests and stops; the frontend drives its own
-    // cancel UI, so no `newman://done` is emitted here.
+    // Kills the newman process and bumps the generation so the run task drops
+    // its result; the frontend drives its own cancel UI, so no `newman://done`
+    // is emitted here.
     stop_current(&state);
     Ok(())
 }
@@ -1833,6 +1886,9 @@ pub fn run() {
             generation: AtomicU64::new(0),
             last_result: Mutex::new(None),
             http,
+            warm_newman: Mutex::new(None),
+            warm_wanted: AtomicBool::new(false),
+            cancel_run: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             get_api_keys,
@@ -1855,6 +1911,8 @@ pub fn run() {
             fetch_environments,
             export_environment,
             run_newman,
+            prewarm_newman,
+            discard_prewarmed_newman,
             read_newman_json,
             cancel_newman,
             get_presets,
