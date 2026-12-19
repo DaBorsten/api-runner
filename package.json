@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "bun check && vite build",
     "preview": "vite preview",
-    "lint": "oxlint src/",
+    "lint": "bun lint --no-script src/",
     "format": "bun fmt src/",
     "tauri": "tauri",
     "bump": "bun scripts/bump.ts"
@@ -36,7 +36,6 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "oxc-transform-react": "^0.163.0",
-    "oxlint": "^1.98.0",
     "typescript": "~7.1.2",
     "vite": "^8.4.4"
   }
